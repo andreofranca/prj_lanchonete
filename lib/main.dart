@@ -6,7 +6,11 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'constants.dart';
 import 'formatters.dart'; 
+import 'screens/gestao_lojas_screen.dart';
+import 'screens/gestao_usuarios_screen.dart';
+import 'screens/auditoria_screen.dart';
 import 'screens/teste_estoque_screen.dart';
+import 'screens/login_acesso_screen.dart';
 
 
 Future<void> main() async {
@@ -98,6 +102,20 @@ class ResultadoNotificacaoWhatsApp {
   bool get algumEnviado => enviadoFabrica || enviadoCliente;
 }
 
+class ConfiguracaoEntrega {
+  String tipoCalculoFrete;
+  double raioMaximoKm;
+  double valorFreteFixo;
+  double valorFretePorKm;
+
+  ConfiguracaoEntrega({
+    required this.tipoCalculoFrete,
+    required this.raioMaximoKm,
+    required this.valorFreteFixo,
+    required this.valorFretePorKm,
+  });
+}
+
 class Pedido {
   final String numeroPedido, nomeCliente, telefoneCliente;
   String statusLogistico; 
@@ -105,6 +123,7 @@ class Pedido {
   final String tipoEntrega; 
   final String? enderecoCompleto; 
   final double taxaEntrega;
+  final double? distanciaEntregaKm;
   final String formaPagamento;
   final double? trocoPara;
   final List<ItemCarrinho> itens;
@@ -112,6 +131,7 @@ class Pedido {
   final DateTime dataHora;
   bool notificacaoNovoPedidoFabrica;
   bool notificacaoNovoPedidoCliente;
+  bool notificacaoPreparandoCliente;
   bool notificacaoDespachoFabrica;
   bool notificacaoDespachoCliente;
 
@@ -122,6 +142,7 @@ class Pedido {
     required this.tipoEntrega, 
     this.enderecoCompleto, 
     required this.taxaEntrega,
+    this.distanciaEntregaKm,
     required this.formaPagamento, 
     this.trocoPara,
     required this.itens, 
@@ -131,6 +152,7 @@ class Pedido {
     this.statusPagamento = 'AGUARDANDO',
     this.notificacaoNovoPedidoFabrica = false,
     this.notificacaoNovoPedidoCliente = false,
+    this.notificacaoPreparandoCliente = false,
     this.notificacaoDespachoFabrica = false,
     this.notificacaoDespachoCliente = false,
   });
@@ -181,6 +203,12 @@ List<Usuario> listaUsuarios = [
 List<ItemCarrinho> carrinhoAtual = [];
 List<Pedido> listaPedidosGerais = []; 
 List<RegistroDiferencaCaixa> listaFechamentosDiferenca = [];
+ConfiguracaoEntrega configuracaoEntrega = ConfiguracaoEntrega(
+  tipoCalculoFrete: 'POR_KM',
+  raioMaximoKm: raioEntregaPadraoKm,
+  valorFreteFixo: 7.00,
+  valorFretePorKm: valorFretePorKmPadrao,
+);
 
 // =============================================================================
 // 🍔 CARDÁPIO GIGANTE RESTAURADO (COM ESTOQUE)
@@ -218,7 +246,27 @@ class AppLanchonete extends StatelessWidget {
         elevatedButtonTheme: ElevatedButtonThemeData(style: ElevatedButton.styleFrom(backgroundColor: corPrimaria, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15))),
         inputDecorationTheme: const InputDecorationTheme(filled: true, fillColor: Colors.white, border: OutlineInputBorder(), floatingLabelBehavior: FloatingLabelBehavior.always),
       ),
-      home: const PainelTesteCompleto(),
+      home: const AuthGate(),
+    );
+  }
+}
+
+class AuthGate extends StatelessWidget {
+  const AuthGate({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final auth = Supabase.instance.client.auth;
+    return StreamBuilder<AuthState>(
+      stream: auth.onAuthStateChange,
+      initialData: AuthState(AuthChangeEvent.initialSession, auth.currentSession),
+      builder: (context, snapshot) {
+        final session = snapshot.data?.session;
+        if (session == null) {
+          return const TelaLoginAcesso();
+        }
+        return const PainelTesteCompleto();
+      },
     );
   }
 }
@@ -236,6 +284,9 @@ class _PainelTesteCompletoState extends State<PainelTesteCompleto> {
   late final List<Widget> _abas = const [
     TelaCardapioCliente(),
     TelaTesteEstoque(),
+    TelaGestaoLojas(),
+    TelaGestaoUsuarios(),
+    TelaAuditoria(),
   ];
 
   @override
@@ -262,6 +313,21 @@ class _PainelTesteCompletoState extends State<PainelTesteCompleto> {
             icon: Icon(Icons.inventory_2_outlined),
             selectedIcon: Icon(Icons.inventory_2),
             label: 'Estoque',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.admin_panel_settings_outlined),
+            selectedIcon: Icon(Icons.admin_panel_settings),
+            label: 'ERP Admin',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.people_outlined),
+            selectedIcon: Icon(Icons.people),
+            label: 'Usuários',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.history_outlined),
+            selectedIcon: Icon(Icons.history),
+            label: 'Auditoria',
           ),
         ],
       ),
@@ -577,6 +643,7 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
   final _complemento = TextEditingController(); 
   final _bairro = TextEditingController(); 
   final _cidade = TextEditingController(); 
+  final _distanciaKm = TextEditingController();
   final _trocoPara = TextEditingController();
   
   bool _buscandoCep = false; 
@@ -585,7 +652,16 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
   bool _precisaTroco = false;
   
   double get subtotal => carrinhoAtual.fold(0, (total, item) => total + (item.produto.preco * item.quantidade)); 
-  double get taxaAplicada => _tipoEntrega == 'ENTREGA' ? taxaEntregaFixa : 0.0; 
+  double get _distanciaEntregaKm => double.tryParse(_distanciaKm.text.replaceAll(',', '.')) ?? 0.0;
+  
+  double get taxaAplicada {
+    if (_tipoEntrega != 'ENTREGA') return 0.0;
+    if (configuracaoEntrega.tipoCalculoFrete == 'FIXO') {
+      return configuracaoEntrega.valorFreteFixo;
+    } else {
+      return configuracaoEntrega.valorFretePorKm * _distanciaEntregaKm;
+    }
+  } 
   double get valorTotal => subtotal + taxaAplicada;
 
   String _normalizarTelefoneWhatsApp(String telefone) {
@@ -640,7 +716,7 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
       mensagemCliente += '\n*Troco previsto:* R\$ ${valorTrocoCalculado.toStringAsFixed(2).replaceAll('.', ',')}';
     }
 
-    mensagemCliente += '\n\nEstamos preparando seu pedido. Em breve enviaremos nova atualização.';
+    mensagemCliente += '\n\nPedido recebido! Assim que entrar em preparo, avisaremos por aqui.';
     return mensagemCliente;
   }
 
@@ -723,6 +799,29 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
   Future<void> _finalizarPedido() async {
     if (_chaveForm.currentState!.validate()) {
       if (carrinhoAtual.isEmpty) return;
+
+      if (_tipoEntrega == 'ENTREGA') {
+        final distanciaKm = _distanciaEntregaKm;
+        if (distanciaKm <= 0) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Informe a distância da entrega em km.'),
+              backgroundColor: Colors.red,
+            ),
+          );
+          return;
+        }
+
+        if (distanciaKm > configuracaoEntrega.raioMaximoKm) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Distância fora da área de entrega. Raio máximo: ${configuracaoEntrega.raioMaximoKm.toStringAsFixed(1).replaceAll('.', ',')} km.'),
+              backgroundColor: Colors.red,
+            ),
+          );
+          return;
+        }
+      }
       
       double valorTrocoCalculado = 0; 
       double valorDinheiroCliente = 0;
@@ -755,6 +854,7 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
         telefoneCliente: _telefone.text, 
         tipoEntrega: _tipoEntrega, 
         taxaEntrega: taxaAplicada, 
+        distanciaEntregaKm: _tipoEntrega == 'ENTREGA' ? _distanciaEntregaKm : null,
         enderecoCompleto: enderecoMontado, 
         formaPagamento: _formaPagamento, 
         trocoPara: valorDinheiroCliente > 0 ? valorDinheiroCliente : null, 
@@ -764,7 +864,7 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
       ));
       
       String textoItens = carrinhoAtual.map((i) => "${i.quantidade}x ${i.produto.nome} (${CurrencyHelper.formatCurrency(i.produto.preco * i.quantidade)})" ).join('\n');
-      String cabecalhoLogistica = _tipoEntrega == 'ENTREGA' ? "🛵 *ENTREGA EM:*\n$enderecoMontado\n*Taxa de Entrega:* ${CurrencyHelper.formatCurrency(taxaAplicada)}\n" : "🛍️ *RETIRADA NO BALCÃO*\nO cliente virá buscar na loja.\n";
+      String cabecalhoLogistica = _tipoEntrega == 'ENTREGA' ? "🛵 *ENTREGA EM:*\n$enderecoMontado\n*Distância:* ${_distanciaEntregaKm.toStringAsFixed(1).replaceAll('.', ',')} km\n*Taxa de Entrega:* ${CurrencyHelper.formatCurrency(taxaAplicada)}\n" : "🛍️ *RETIRADA NO BALCÃO*\nO cliente virá buscar na loja.\n";
       String detalhesPagamento = "*Forma de Pagamento:* $_formaPagamento"; 
       
       if (_formaPagamento == 'DINHEIRO') {
@@ -861,7 +961,7 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
                           padding: const EdgeInsets.only(top: 8.0), 
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween, 
-                            children: [const Text("Taxa de Entrega:", style: TextStyle(color: Colors.red)), Text("+ R\$ ${taxaAplicada.toStringAsFixed(2).replaceAll('.', ',')}", style: const TextStyle(color: Colors.red))]
+                            children: [Text(configuracaoEntrega.tipoCalculoFrete == 'FIXO' ? "Frete (Valor Fixo):" : "Frete (${_distanciaEntregaKm.toStringAsFixed(1).replaceAll('.', ',')} km):", style: const TextStyle(color: Colors.red)), Text("+ R\$ ${taxaAplicada.toStringAsFixed(2).replaceAll('.', ',')}", style: const TextStyle(color: Colors.red))]
                           )
                         ), 
                       const Divider(), 
@@ -906,7 +1006,12 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
                             selected: {_tipoEntrega},
                             showSelectedIcon: false,
                             onSelectionChanged: (selecionados) {
-                              setState(() => _tipoEntrega = selecionados.first);
+                              setState(() {
+                                _tipoEntrega = selecionados.first;
+                                if (_tipoEntrega == 'RETIRADA') {
+                                  _distanciaKm.clear();
+                                }
+                              });
                             },
                           ),
                         ), 
@@ -938,6 +1043,22 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
                         const SizedBox(height: 20),
                         
                         if (_tipoEntrega == 'ENTREGA') ...[
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(12),
+                            margin: const EdgeInsets.only(bottom: 16),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.orange.shade200),
+                            ),
+                            child: Text(
+                              configuracaoEntrega.tipoCalculoFrete == 'FIXO' 
+                                ? 'Área de entrega: até ${configuracaoEntrega.raioMaximoKm.toStringAsFixed(1).replaceAll('.', ',')} km | Frete Fixo: R\$ ${configuracaoEntrega.valorFreteFixo.toStringAsFixed(2).replaceAll('.', ',')}'
+                                : 'Área de entrega: até ${configuracaoEntrega.raioMaximoKm.toStringAsFixed(1).replaceAll('.', ',')} km | Frete: R\$ ${configuracaoEntrega.valorFretePorKm.toStringAsFixed(2).replaceAll('.', ',')} por km',
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
                           Row(
                             children: [
                               Expanded(
@@ -962,6 +1083,29 @@ class _TelaCheckoutExpressoState extends State<TelaCheckoutExpresso> {
                               )
                             ]
                           ), 
+                          const SizedBox(height: 20),
+                          TextFormField(
+                            controller: _distanciaKm,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]'))],
+                            decoration: InputDecoration(
+                              labelText: 'Distância da entrega (km) *',
+                              hintText: 'Ex: 3,5',
+                              helperText: 'Máximo permitido: ${configuracaoEntrega.raioMaximoKm.toStringAsFixed(1).replaceAll('.', ',')} km',
+                            ),
+                            validator: (v) {
+                              if (_tipoEntrega != 'ENTREGA') return null;
+                              final distancia = double.tryParse((v ?? '').replaceAll(',', '.'));
+                              if (distancia == null || distancia <= 0) {
+                                return 'Informe a distância em km';
+                              }
+                              if (distancia > configuracaoEntrega.raioMaximoKm) {
+                                return 'Fora do raio permitido';
+                              }
+                              return null;
+                            },
+                            onChanged: (_) => setState(() {}),
+                          ),
                           const SizedBox(height: 20), 
                           Row(
                             children: [
@@ -2222,13 +2366,17 @@ class _TelaGestaoPedidosState extends State<TelaGestaoPedidos> {
       mensagem += '\n*Troco para:* R\$ ${pedido.trocoPara!.toStringAsFixed(2).replaceAll('.', ',')}';
     }
 
-    return '$mensagem\n\nEstamos preparando seu pedido.';
+    return '$mensagem\n\nPedido recebido com sucesso. Avisaremos quando iniciar o preparo.';
+  }
+
+  String _montarMensagemPreparandoCliente(Pedido pedido) {
+    return 'Olá ${pedido.nomeCliente}!\n\nSeu pedido ${pedido.numeroPedido} está em preparo.\n\nAssim que estiver pronto para saída, enviaremos a próxima atualização.';
   }
 
   String _montarMensagemNovoPedidoFabrica(Pedido pedido) {
     final subtotalPedido = pedido.total - pedido.taxaEntrega;
     final logistica = pedido.tipoEntrega == 'ENTREGA'
-        ? '🛵 *ENTREGA EM:*\n${pedido.enderecoCompleto ?? 'Endereço não informado'}\n*Taxa de Entrega:* R\$ ${pedido.taxaEntrega.toStringAsFixed(2).replaceAll('.', ',')}'
+        ? '🛵 *ENTREGA EM:*\n${pedido.enderecoCompleto ?? 'Endereço não informado'}\n*Distância:* ${pedido.distanciaEntregaKm?.toStringAsFixed(1).replaceAll('.', ',') ?? '-'} km\n*Taxa de Entrega:* R\$ ${pedido.taxaEntrega.toStringAsFixed(2).replaceAll('.', ',')}'
         : '🛍️ *RETIRADA NO BALCÃO*';
 
     var mensagem = '*NOVO PEDIDO: ${pedido.numeroPedido}*\n\n*Cliente:* ${pedido.nomeCliente}\n*Contato:* ${pedido.telefoneCliente}\n\n$logistica\n\n*ITENS:*\n${_resumirItensPedido(pedido)}\n\n---------------------------\n*SUBTOTAL:* R\$ ${subtotalPedido.toStringAsFixed(2).replaceAll('.', ',')}\n*TOTAL A PAGAR:* R\$ ${pedido.total.toStringAsFixed(2).replaceAll('.', ',')}\n---------------------------\n\n*Forma de Pagamento:* ${pedido.formaPagamento}';
@@ -2315,6 +2463,38 @@ class _TelaGestaoPedidosState extends State<TelaGestaoPedidos> {
     });
   }
 
+  Future<void> _notificarPreparandoAutomaticamente(Pedido pedido) async {
+    if (pedido.notificacaoPreparandoCliente) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Status PREPARANDO já notificado anteriormente ao cliente.'),
+            backgroundColor: Colors.blueGrey,
+          ),
+        );
+      }
+      return;
+    }
+
+    final enviado = await _enviarMensagemIndividual(
+      telefone: _normalizarTelefoneWhatsApp(pedido.telefoneCliente),
+      mensagem: _montarMensagemPreparandoCliente(pedido),
+    );
+
+    pedido.notificacaoPreparandoCliente = enviado;
+
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(enviado
+            ? 'Cliente ${pedido.nomeCliente} notificado: pedido em preparo.'
+            : 'Não foi possível abrir a conversa para avisar que o pedido está em preparo.'),
+        backgroundColor: enviado ? Colors.green : Colors.red,
+      ),
+    );
+  }
+
   Widget _buildStatusNotificacao(String titulo, bool enviado) {
     final cor = enviado ? Colors.green : Colors.orange;
     final texto = enviado ? 'aberta' : 'pendente';
@@ -2337,15 +2517,20 @@ class _TelaGestaoPedidosState extends State<TelaGestaoPedidos> {
     var total = 0;
     if (pedido.notificacaoNovoPedidoFabrica) total++;
     if (pedido.notificacaoNovoPedidoCliente) total++;
+    if (pedido.notificacaoPreparandoCliente) total++;
     if (pedido.notificacaoDespachoFabrica) total++;
     if (pedido.notificacaoDespachoCliente) total++;
     return total;
   }
 
   int _totalNotificacoesEsperadas(Pedido pedido) {
-    return pedido.statusLogistico == 'DESPACHADO' || pedido.statusLogistico == 'ENTREGUE'
-        ? 4
-        : 2;
+    if (pedido.statusLogistico == 'DESPACHADO' || pedido.statusLogistico == 'ENTREGUE') {
+      return 5;
+    }
+    if (pedido.statusLogistico == 'PREPARANDO') {
+      return 3;
+    }
+    return 2;
   }
 
   Widget _buildResumoWhatsapp(Pedido pedido) {
@@ -2497,6 +2682,8 @@ class _TelaGestaoPedidosState extends State<TelaGestaoPedidos> {
         if (pedido.tipoEntrega == 'ENTREGA') ...[
           Text("Endereço: ${pedido.enderecoCompleto}", style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.indigo)), 
           const SizedBox(height: 5), 
+          Text("Distância: ${pedido.distanciaEntregaKm?.toStringAsFixed(1).replaceAll('.', ',') ?? '-'} km", style: const TextStyle(color: Colors.grey, fontSize: 12)), 
+          const SizedBox(height: 5), 
           Text("Taxa de Entrega: R\$ ${pedido.taxaEntrega.toStringAsFixed(2).replaceAll('.', ',')}", style: const TextStyle(color: Colors.grey, fontSize: 12)), 
           const Divider()
         ], 
@@ -2536,6 +2723,8 @@ class _TelaGestaoPedidosState extends State<TelaGestaoPedidos> {
             _buildStatusNotificacao('Novo pedido - fábrica', pedido.notificacaoNovoPedidoFabrica),
             const SizedBox(height: 6),
             _buildStatusNotificacao('Novo pedido - cliente', pedido.notificacaoNovoPedidoCliente),
+            const SizedBox(height: 6),
+            _buildStatusNotificacao('Em preparo - cliente', pedido.notificacaoPreparandoCliente),
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -2556,6 +2745,20 @@ class _TelaGestaoPedidosState extends State<TelaGestaoPedidos> {
                   },
                   icon: const Icon(Icons.person, size: 18),
                   label: const Text('Reenviar cliente'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final enviado = await _enviarMensagemIndividual(
+                      telefone: _normalizarTelefoneWhatsApp(pedido.telefoneCliente),
+                      mensagem: _montarMensagemPreparandoCliente(pedido),
+                    );
+                    if (enviado) {
+                      setState(() => pedido.notificacaoPreparandoCliente = true);
+                      setDialogState(() {});
+                    }
+                  },
+                  icon: const Icon(Icons.local_fire_department, size: 18),
+                  label: const Text('Reenviar preparo'),
                 ),
               ],
             ),
@@ -2709,6 +2912,12 @@ class _TelaGestaoPedidosState extends State<TelaGestaoPedidos> {
 
                           setState(() => p.statusLogistico = novoStatus);
 
+                          if (novoStatus == 'PREPARANDO' && statusAnterior != 'PREPARANDO') {
+                            Future.delayed(const Duration(milliseconds: 500), () {
+                              _notificarPreparandoAutomaticamente(p);
+                            });
+                          }
+
                           if (novoStatus == 'DESPACHADO' && statusAnterior != 'DESPACHADO') {
                             Future.delayed(const Duration(milliseconds: 500), () {
                               _notificarDespachoAutomaticamente(p);
@@ -2828,10 +3037,295 @@ class _TelaGestaoPedidosState extends State<TelaGestaoPedidos> {
       },
     );
   }
-  Widget _abaListagemFinal(List<Pedido> lista, {required bool isCancelado}) { if (lista.isEmpty) return Center(child: Text(isCancelado ? "Nenhum pedido cancelado." : "Nenhum pedido concluído.", style: const TextStyle(fontSize: 18, color: Colors.grey))); return ListView.builder(itemCount: lista.length, itemBuilder: (context, index) { final p = lista[index]; return Card(color: isCancelado ? Colors.red[50] : Colors.green[50], margin: const EdgeInsets.only(bottom: 15), child: ListTile(leading: Icon(isCancelado ? Icons.cancel : Icons.check_circle, color: isCancelado ? Colors.red : Colors.green, size: 30), title: Text("${p.numeroPedido} - ${p.nomeCliente}", style: const TextStyle(fontWeight: FontWeight.bold)), subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [Text("Pagamento: ${p.formaPagamento} | Total: R\$ ${p.total.toStringAsFixed(2).replaceAll('.', ',')}"), const SizedBox(height: 6), _buildResumoWhatsapp(p)]), trailing: IconButton(icon: const Icon(Icons.visibility, color: Colors.blue), onPressed: () => _verDetalhesPedido(p)))); }); }
-  @override Widget build(BuildContext context) {
-    List<Pedido> opAtivas = listaPedidosGerais.where((p) => p.statusLogistico != 'ENTREGUE' && p.statusLogistico != 'CANCELADO').toList()..sort((a, b) => b.dataHora.compareTo(a.dataHora)); List<Pedido> aguardandoPagamento = listaPedidosGerais.where((p) => p.statusPagamento == 'AGUARDANDO' && p.statusLogistico != 'CANCELADO').toList()..sort((a, b) => b.dataHora.compareTo(a.dataHora)); List<Pedido> concluidos = listaPedidosGerais.where((p) => p.statusLogistico == 'ENTREGUE' && p.statusPagamento == 'PAGO').toList()..sort((a, b) => b.dataHora.compareTo(a.dataHora)); List<Pedido> cancelados = listaPedidosGerais.where((p) => p.statusLogistico == 'CANCELADO').toList()..sort((a, b) => b.dataHora.compareTo(a.dataHora));
-    return DefaultTabController(length: 4, child: Padding(padding: const EdgeInsets.all(32.0), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text("Controle de Pedidos e Caixa", style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)), const SizedBox(height: 20), const TabBar(labelColor: corPrimaria, unselectedLabelColor: Colors.grey, indicatorColor: corPrimaria, isScrollable: true, tabs: [Tab(text: "1. COZINHA (Operação)"), Tab(text: "2. CAIXA (Pendentes)"), Tab(text: "3. CONCLUÍDOS (Sucesso)"), Tab(text: "4. CANCELADOS (Estornos)")]), const SizedBox(height: 20), Expanded(child: TabBarView(children: [_abaOperacao(opAtivas), _abaCaixa(aguardandoPagamento), _abaListagemFinal(concluidos, isCancelado: false), _abaListagemFinal(cancelados, isCancelado: true)]))])));
+  Widget _abaListagemFinal(List<Pedido> lista, {required bool isCancelado}) {
+    if (lista.isEmpty) {
+      return Center(
+        child: Text(
+          isCancelado ? 'Nenhum pedido cancelado.' : 'Nenhum pedido concluído.',
+          style: const TextStyle(fontSize: 18, color: Colors.grey),
+        ),
+      );
+    }
+
+    return ListView.builder(
+      itemCount: lista.length,
+      itemBuilder: (context, index) {
+        final p = lista[index];
+        return Card(
+          color: isCancelado ? Colors.red[50] : Colors.green[50],
+          margin: const EdgeInsets.only(bottom: 15),
+          child: ListTile(
+            leading: Icon(
+              isCancelado ? Icons.cancel : Icons.check_circle,
+              color: isCancelado ? Colors.red : Colors.green,
+              size: 30,
+            ),
+            title: Text('${p.numeroPedido} - ${p.nomeCliente}', style: const TextStyle(fontWeight: FontWeight.bold)),
+            subtitle: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('Pagamento: ${p.formaPagamento} | Total: R\$ ${p.total.toStringAsFixed(2).replaceAll('.', ',')}'),
+                const SizedBox(height: 6),
+                _buildResumoWhatsapp(p),
+              ],
+            ),
+            trailing: IconButton(
+              icon: const Icon(Icons.visibility, color: Colors.blue),
+              onPressed: () => _verDetalhesPedido(p),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _abrirConfiguracaoEntregaDialog() async {
+    String tipoSelecionado = configuracaoEntrega.tipoCalculoFrete;
+    
+    final raioCtrl = TextEditingController(
+      text: configuracaoEntrega.raioMaximoKm.toStringAsFixed(1).replaceAll('.', ','),
+    );
+    final valorFixoCtrl = TextEditingController(
+      text: configuracaoEntrega.valorFreteFixo.toStringAsFixed(2).replaceAll('.', ','),
+    );
+    final valorKmCtrl = TextEditingController(
+      text: configuracaoEntrega.valorFretePorKm.toStringAsFixed(2).replaceAll('.', ','),
+    );
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setState) {
+            return AlertDialog(
+              title: const Text('Configuração de Entrega'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // Raio máximo de entrega
+                    TextField(
+                      controller: raioCtrl,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]'))],
+                      decoration: const InputDecoration(
+                        labelText: 'Raio máximo de entrega (km)',
+                        helperText: 'Distância máxima permitida',
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    
+                    // Seletor de tipo de cálculo
+                    const Text(
+                      'Tipo de Cálculo do Frete:',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 8),
+                    RadioListTile<String>(
+                      title: const Text('Valor Fixo'),
+                      subtitle: const Text('Mesmo valor para qualquer distância'),
+                      value: 'FIXO',
+                      groupValue: tipoSelecionado,
+                      onChanged: (value) {
+                        setState(() {
+                          tipoSelecionado = value!;
+                        });
+                      },
+                    ),
+                    RadioListTile<String>(
+                      title: const Text('Cálculo por KM'),
+                      subtitle: const Text('Valor multiplica pela distância'),
+                      value: 'POR_KM',
+                      groupValue: tipoSelecionado,
+                      onChanged: (value) {
+                        setState(() {
+                          tipoSelecionado = value!;
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 16),
+                    
+                    // Campo de valor fixo (visível apenas quando FIXO)
+                    if (tipoSelecionado == 'FIXO')
+                      TextField(
+                        controller: valorFixoCtrl,
+                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]'))],
+                        decoration: const InputDecoration(
+                          labelText: 'Valor fixo do frete (R\$)',
+                          helperText: 'Será cobrado independente da distância',
+                        ),
+                      ),
+                    
+                    // Campo de valor por KM (visível apenas quando POR_KM)
+                    if (tipoSelecionado == 'POR_KM')
+                      TextField(
+                        controller: valorKmCtrl,
+                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]'))],
+                        decoration: const InputDecoration(
+                          labelText: 'Valor do frete por km (R\$)',
+                          helperText: 'Será multiplicado pela distância',
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancelar'),
+                ),
+                ElevatedButton(
+                  onPressed: () {
+                    final raio = double.tryParse(raioCtrl.text.replaceAll(',', '.'));
+                    final valorFixo = double.tryParse(valorFixoCtrl.text.replaceAll(',', '.'));
+                    final valorKm = double.tryParse(valorKmCtrl.text.replaceAll(',', '.'));
+
+                    // Validação do raio
+                    if (raio == null || raio <= 0) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Informe um raio válido (maior que 0).'),
+                          backgroundColor: Colors.red,
+                        ),
+                      );
+                      return;
+                    }
+
+                    // Validação do tipo e valor correspondente
+                    if (tipoSelecionado == 'FIXO') {
+                      if (valorFixo == null || valorFixo < 0) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Informe um valor fixo válido.'),
+                            backgroundColor: Colors.red,
+                          ),
+                        );
+                        return;
+                      }
+                    } else {
+                      if (valorKm == null || valorKm < 0) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Informe um valor por KM válido.'),
+                            backgroundColor: Colors.red,
+                          ),
+                        );
+                        return;
+                      }
+                    }
+
+                    // Atualizar configuração
+                    this.setState(() {
+                      configuracaoEntrega.tipoCalculoFrete = tipoSelecionado;
+                      configuracaoEntrega.raioMaximoKm = raio;
+                      configuracaoEntrega.valorFreteFixo = valorFixo ?? 0.0;
+                      configuracaoEntrega.valorFretePorKm = valorKm ?? 0.0;
+                    });
+
+                    Navigator.pop(ctx);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Configuração de entrega atualizada com sucesso.'),
+                        backgroundColor: Colors.green,
+                      ),
+                    );
+                  },
+                  child: const Text('Salvar'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    List<Pedido> opAtivas = listaPedidosGerais
+        .where((p) => p.statusLogistico != 'ENTREGUE' && p.statusLogistico != 'CANCELADO')
+        .toList()
+      ..sort((a, b) => b.dataHora.compareTo(a.dataHora));
+    List<Pedido> aguardandoPagamento = listaPedidosGerais
+        .where((p) => p.statusPagamento == 'AGUARDANDO' && p.statusLogistico != 'CANCELADO')
+        .toList()
+      ..sort((a, b) => b.dataHora.compareTo(a.dataHora));
+    List<Pedido> concluidos = listaPedidosGerais
+        .where((p) => p.statusLogistico == 'ENTREGUE' && p.statusPagamento == 'PAGO')
+        .toList()
+      ..sort((a, b) => b.dataHora.compareTo(a.dataHora));
+    List<Pedido> cancelados = listaPedidosGerais
+        .where((p) => p.statusLogistico == 'CANCELADO')
+        .toList()
+      ..sort((a, b) => b.dataHora.compareTo(a.dataHora));
+
+    return DefaultTabController(
+      length: 4,
+      child: Padding(
+        padding: const EdgeInsets.all(32.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Controle de Pedidos e Caixa', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 16),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.orange.shade200),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      configuracaoEntrega.tipoCalculoFrete == 'FIXO'
+                          ? 'Raio de entrega: ${configuracaoEntrega.raioMaximoKm.toStringAsFixed(1).replaceAll('.', ',')} km | Frete Fixo: R\$ ${configuracaoEntrega.valorFreteFixo.toStringAsFixed(2).replaceAll('.', ',')}'
+                          : 'Raio de entrega: ${configuracaoEntrega.raioMaximoKm.toStringAsFixed(1).replaceAll('.', ',')} km | Frete: R\$ ${configuracaoEntrega.valorFretePorKm.toStringAsFixed(2).replaceAll('.', ',')} por km',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  OutlinedButton.icon(
+                    onPressed: _abrirConfiguracaoEntregaDialog,
+                    icon: const Icon(Icons.tune),
+                    label: const Text('Configurar frete'),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 20),
+            const TabBar(
+              labelColor: corPrimaria,
+              unselectedLabelColor: Colors.grey,
+              indicatorColor: corPrimaria,
+              isScrollable: true,
+              tabs: [
+                Tab(text: '1. COZINHA (Operação)'),
+                Tab(text: '2. CAIXA (Pendentes)'),
+                Tab(text: '3. CONCLUÍDOS (Sucesso)'),
+                Tab(text: '4. CANCELADOS (Estornos)'),
+              ],
+            ),
+            const SizedBox(height: 20),
+            Expanded(
+              child: TabBarView(
+                children: [
+                  _abaOperacao(opAtivas),
+                  _abaCaixa(aguardandoPagamento),
+                  _abaListagemFinal(concluidos, isCancelado: false),
+                  _abaListagemFinal(cancelados, isCancelado: true),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

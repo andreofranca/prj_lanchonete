@@ -17,7 +17,8 @@ const String whatsappRegiao = "21";
 // ============================================================================
 // VALORES FIXOS DE NEGÓCIO
 // ============================================================================
-const double taxaEntregaFixa = 7.00;
+const double raioEntregaPadraoKm = 8.00;
+const double valorFretePorKmPadrao = 2.50;
 const int estoqueDefault = 50;
 const int quantidadeMaximaCarrinho = 99;
 const Duration tempoSnackbar = Duration(seconds: 2);
