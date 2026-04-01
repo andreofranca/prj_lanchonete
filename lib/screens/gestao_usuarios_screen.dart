@@ -98,6 +98,7 @@ class _TelaGestaoUsuariosState extends State<TelaGestaoUsuarios> {
                         FilteringTextInputFormatter.allow(
                           RegExp(r'[a-zA-Z0-9._-]'),
                         ),
+                        UpperCaseTextFormatter(),
                       ],
                       validator: (v) {
                         if (v == null || v.trim().isEmpty) {
@@ -307,7 +308,7 @@ class _TelaGestaoUsuariosState extends State<TelaGestaoUsuarios> {
 
                   final novoUsuario = Usuario(
                     idUsuario: usuario?.idUsuario ?? '',
-                    usuario: usuarioCtrl.text.trim(),
+                    usuario: usuarioCtrl.text.trim().toUpperCase(),
                     nomeCompleto: nomeCtrl.text.trim(),
                     cargo: cargoSelecionado,
                     idLoja:

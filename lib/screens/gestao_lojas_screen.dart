@@ -2,7 +2,10 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
+import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../formatters.dart';
@@ -10,27 +13,60 @@ import '../models/loja.dart';
 import '../repositories/lojas_repository.dart';
 
 class TelaGestaoLojas extends StatefulWidget {
-  const TelaGestaoLojas({super.key});
+  final Stream<List<Loja>> Function()? observarLojas;
+  final Future<void> Function(Loja loja)? criarLoja;
+  final Future<void> Function(Loja loja)? atualizarLoja;
+  final Future<Map<String, dynamic>?> Function(String cep)? buscarEnderecoPorCep;
+  final Future<LatLng?> Function(String endereco)? geocodificarEndereco;
+  final Future<LatLng?> Function()? obterMinhaLocalizacao;
+
+  const TelaGestaoLojas({
+    super.key,
+    this.observarLojas,
+    this.criarLoja,
+    this.atualizarLoja,
+    this.buscarEnderecoPorCep,
+    this.geocodificarEndereco,
+    this.obterMinhaLocalizacao,
+  });
 
   @override
   State<TelaGestaoLojas> createState() => _TelaGestaoLojasState();
 }
 
 class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
-  final LojasRepository _repository = LojasRepository();
+  LojasRepository? _repository;
+
+  LojasRepository get _effectiveRepository {
+    return _repository ??= LojasRepository();
+  }
+
+  Stream<List<Loja>> _observarLojas() {
+    return widget.observarLojas?.call() ?? _effectiveRepository.observarLojas();
+  }
+
+  Future<void> _criarLoja(Loja loja) {
+    return widget.criarLoja?.call(loja) ?? _effectiveRepository.criarLoja(loja);
+  }
+
+  Future<void> _atualizarLoja(Loja loja) {
+    return widget.atualizarLoja?.call(loja) ?? _effectiveRepository.atualizarLoja(loja);
+  }
 
   String _nomeCampoAmigavel(String coluna) {
     switch (coluna) {
-      case 'nome_loja':
+      case 'nome':
         return 'Nome da Loja';
+      case 'endereco_completo':
+        return 'Endereco completo';
       case 'whatsapp_loja':
         return 'WhatsApp da Loja';
-      case 'cnpj':
-        return 'CNPJ';
-      case 'raio_maximo_km':
-        return 'Raio máximo (km)';
-      case 'tipo_calculo_frete':
+      case 'tipo_frete':
         return 'Tipo de frete';
+      case 'valor_frete_base':
+        return 'Valor base do frete';
+      case 'raio_maximo_km':
+        return 'Raio maximo de entrega';
       default:
         return coluna;
     }
@@ -39,13 +75,21 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
   String _mensagemErroSalvarLoja(Object erro) {
     if (erro is PostgrestException) {
       final codigo = erro.code ?? '';
-      final detalhe = (erro.details ?? '').toString().toLowerCase();
       final mensagem = erro.message.toString().toLowerCase();
 
+      if (codigo == '54001' || mensagem.contains('stack depth')) {
+        return 'Erro do banco [54001]: recursao no RLS da tabela lojas. Rode a migration de correcao de RLS no Supabase antes de tentar salvar.';
+      }
+
+      if (codigo == '42703') {
+        return 'Erro do banco [42703]: a tabela lojas ainda nao possui todas as colunas novas. Rode a migration 20260401_004_lojas_geo_and_delivery.sql.';
+      }
+
+      if (codigo == '42P01') {
+        return 'Erro do banco [42P01]: a tabela lojas nao existe no schema esperado. Rode a migration de lojas no Supabase.';
+      }
+
       if (codigo == '23505') {
-        if (mensagem.contains('cnpj') || detalhe.contains('cnpj')) {
-          return 'Este CNPJ ja esta cadastrado para outra loja.';
-        }
         return 'Ja existe um cadastro com os mesmos dados unicos.';
       }
 
@@ -68,10 +112,10 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
       }
 
       if (codigo == '22P02') {
-        return 'Ha valor com formato invalido. Revise numeros, CEP e campos de frete.';
+        return 'Ha valor com formato invalido. Revise os campos de frete, endereco e coordenadas.';
       }
 
-      return 'Nao foi possivel salvar a loja agora. Tente novamente em instantes.';
+      return 'Falha ao salvar loja [$codigo]: ${erro.message}';
     }
 
     final textoErro = erro.toString().toLowerCase();
@@ -86,6 +130,9 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
     if (erro is PostgrestException) {
       final codigo = erro.code ?? '';
       final mensagem = erro.message.toLowerCase();
+      if (codigo == '54001' || mensagem.contains('stack depth')) {
+        return 'Erro de recursao no RLS do banco (stack depth). Rode a migration de correcao de RLS e tente novamente.';
+      }
       if (codigo == '42501' || mensagem.contains('row-level security')) {
         return 'Sem permissao para visualizar lojas. Use um usuario SUPER_ADMIN.';
       }
@@ -102,10 +149,116 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
     return 'Erro ao carregar lojas.';
   }
 
+  Future<Map<String, dynamic>?> _buscarEnderecoPorCep(String cep) async {
+    final customLookup = widget.buscarEnderecoPorCep;
+    if (customLookup != null) {
+      return customLookup(cep);
+    }
+
+    final cepLimpo = cep.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cepLimpo.length != 8) return null;
+
+    final response = await http.get(
+      Uri.parse('https://viacep.com.br/ws/$cepLimpo/json/'),
+      headers: const {'Accept': 'application/json'},
+    );
+
+    if (response.statusCode != 200) return null;
+
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    if (data['erro'] == true) return null;
+    return data;
+  }
+
+  Future<LatLng?> _geocodificarEndereco(String endereco) async {
+    final customLookup = widget.geocodificarEndereco;
+    if (customLookup != null) {
+      return customLookup(endereco);
+    }
+
+    final endpoint = Uri.https('nominatim.openstreetmap.org', '/search', {
+      'q': endereco,
+      'format': 'jsonv2',
+      'limit': '1',
+      'countrycodes': 'br',
+      'addressdetails': '1',
+    });
+
+    final response = await http.get(
+      endpoint,
+      headers: const {
+        'Accept': 'application/json',
+        'User-Agent': 'lanchonete-controle/1.0',
+      },
+    );
+
+    if (response.statusCode != 200) return null;
+
+    final parsed = jsonDecode(response.body);
+    if (parsed is! List || parsed.isEmpty) return null;
+
+    final first = parsed.first as Map<String, dynamic>;
+    final lat = double.tryParse((first['lat'] ?? '').toString());
+    final lon = double.tryParse((first['lon'] ?? '').toString());
+    if (lat == null || lon == null) return null;
+
+    return LatLng(lat, lon);
+  }
+
+  Future<LatLng?> _obterMinhaLocalizacao() async {
+    final customProvider = widget.obterMinhaLocalizacao;
+    if (customProvider != null) {
+      return customProvider();
+    }
+
+    var serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) return null;
+
+    var permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+
+    if (permission == LocationPermission.denied ||
+        permission == LocationPermission.deniedForever) {
+      return null;
+    }
+
+    final pos = await Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        timeLimit: Duration(seconds: 10),
+      ),
+    );
+
+    return LatLng(pos.latitude, pos.longitude);
+  }
+
+  String _montarEnderecoCompleto({
+    required String logradouro,
+    required String numero,
+    required String complemento,
+    required String bairro,
+    required String cidade,
+    required String uf,
+    required String cep,
+  }) {
+    final partes = <String>[
+      if (logradouro.trim().isNotEmpty) logradouro.trim(),
+      if (numero.trim().isNotEmpty) numero.trim(),
+      if (complemento.trim().isNotEmpty) complemento.trim(),
+      if (bairro.trim().isNotEmpty) bairro.trim(),
+      if (cidade.trim().isNotEmpty) cidade.trim(),
+      if (uf.trim().isNotEmpty) uf.trim().toUpperCase(),
+      if (cep.trim().isNotEmpty) 'CEP ${cep.trim()}',
+    ];
+    return partes.join(', ');
+  }
+
   Future<void> _abrirDialogCadastro({Loja? loja}) async {
     final formKey = GlobalKey<FormState>();
-    final nomeCtrl = TextEditingController(text: loja?.nomeLoja ?? '');
-    final cnpjCtrl = TextEditingController(text: loja?.cnpj ?? '');
+
+    final nomeCtrl = TextEditingController(text: loja?.nome ?? '');
     final cepCtrl = TextEditingController(text: loja?.cep ?? '');
     final logradouroCtrl = TextEditingController(text: loja?.logradouro ?? '');
     final numeroCtrl = TextEditingController(text: loja?.numero ?? '');
@@ -114,64 +267,103 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
     final cidadeCtrl = TextEditingController(text: loja?.cidade ?? '');
     final ufCtrl = TextEditingController(text: loja?.uf ?? '');
     final whatsappCtrl = TextEditingController(text: loja?.whatsappLoja ?? '');
-    final emailCtrl = TextEditingController(text: loja?.emailLoja ?? '');
-    final telefoneCtrl = TextEditingController(text: loja?.telefoneLoja ?? '');
-    final raioCtrl = TextEditingController(
-      text: (loja?.raioMaximoKm ?? 8.0).toStringAsFixed(1).replaceAll('.', ','),
-    );
-    final freteFixoCtrl = TextEditingController(
-      text: (loja?.valorFreteFixo ?? 0).toStringAsFixed(2).replaceAll('.', ','),
-    );
-    final freteKmCtrl = TextEditingController(
-      text: (loja?.valorFretePorKm ?? 0).toStringAsFixed(2).replaceAll('.', ','),
+    final valorFreteCtrl = TextEditingController(
+      text: loja == null
+          ? ''
+          : loja.valorFreteBase.toStringAsFixed(2).replaceAll('.', ','),
     );
 
-    var tipoFrete = loja?.tipoCalculoFrete ?? 'POR_KM';
+    var tipoFrete = loja?.tipoFrete ?? 'POR_KM';
     var isAberta = loja?.isAberta ?? true;
-    var buscandoCep = false;
+    var raioMaximoKm = loja?.raioMaximoKm ?? 8.0;
+    var coordenada = (loja?.latitude != null && loja?.longitude != null)
+        ? LatLng(loja!.latitude!, loja.longitude!)
+        : const LatLng(-22.9068, -43.1729);
+    var carregandoCep = false;
+    var carregandoMapa = false;
 
     await showDialog<void>(
       context: context,
       builder: (context) {
         return StatefulBuilder(
           builder: (context, setStateDialog) {
-            Future<void> buscarCep(String cepDigits) async {
-              setStateDialog(() => buscandoCep = true);
+            const ob = OutlineInputBorder();
+
+            Future<void> preencherPorCep() async {
+              setStateDialog(() => carregandoCep = true);
               try {
-                final response = await http.get(
-                  Uri.parse('https://viacep.com.br/ws/$cepDigits/json/'),
-                );
-                if (response.statusCode == 200) {
-                  final data = jsonDecode(response.body) as Map<String, dynamic>;
-                  if (data.containsKey('logradouro')) {
-                    setStateDialog(() {
-                      logradouroCtrl.text = (data['logradouro'] as String?) ?? '';
-                      bairroCtrl.text = (data['bairro'] as String?) ?? '';
-                      cidadeCtrl.text = (data['localidade'] as String?) ?? '';
-                      ufCtrl.text = (data['uf'] as String?) ?? '';
-                    });
+                final data = await _buscarEnderecoPorCep(cepCtrl.text);
+                if (data == null) return;
+                logradouroCtrl.text = (data['logradouro'] ?? '').toString();
+                bairroCtrl.text = (data['bairro'] ?? '').toString();
+                cidadeCtrl.text = (data['localidade'] ?? '').toString();
+                ufCtrl.text = (data['uf'] ?? '').toString().toUpperCase();
+                if (logradouroCtrl.text.trim().isNotEmpty &&
+                    cidadeCtrl.text.trim().isNotEmpty &&
+                    ufCtrl.text.trim().isNotEmpty) {
+                  final endereco = _montarEnderecoCompleto(
+                    logradouro: logradouroCtrl.text,
+                    numero: numeroCtrl.text,
+                    complemento: complementoCtrl.text,
+                    bairro: bairroCtrl.text,
+                    cidade: cidadeCtrl.text,
+                    uf: ufCtrl.text,
+                    cep: cepCtrl.text,
+                  );
+                  final geo = await _geocodificarEndereco(endereco);
+                  if (geo != null) {
+                    setStateDialog(() => coordenada = geo);
                   }
                 }
-              } catch (_) {
-                // falha de rede — usuário preenche manualmente
               } finally {
-                setStateDialog(() => buscandoCep = false);
+                setStateDialog(() => carregandoCep = false);
               }
             }
 
-            const ob = OutlineInputBorder();
+            Future<void> localizarNoMapa() async {
+              setStateDialog(() => carregandoMapa = true);
+              try {
+                final endereco = _montarEnderecoCompleto(
+                  logradouro: logradouroCtrl.text,
+                  numero: numeroCtrl.text,
+                  complemento: complementoCtrl.text,
+                  bairro: bairroCtrl.text,
+                  cidade: cidadeCtrl.text,
+                  uf: ufCtrl.text,
+                  cep: cepCtrl.text,
+                );
+                final geo = await _geocodificarEndereco(endereco);
+                if (geo != null) {
+                  setStateDialog(() => coordenada = geo);
+                }
+              } finally {
+                setStateDialog(() => carregandoMapa = false);
+              }
+            }
+
+            Future<void> usarMinhaLocalizacao() async {
+              setStateDialog(() => carregandoMapa = true);
+              try {
+                final minha = await _obterMinhaLocalizacao();
+                if (minha != null) {
+                  setStateDialog(() => coordenada = minha);
+                }
+              } finally {
+                setStateDialog(() => carregandoMapa = false);
+              }
+            }
 
             return AlertDialog(
               title: Text(loja == null ? 'Nova Loja' : 'Editar Loja'),
               content: SizedBox(
-                width: 720,
+                width: 860,
                 child: Form(
                   key: formKey,
                   child: SingleChildScrollView(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        // — Nome ——————————————————————————————————————
                         TextFormField(
                           controller: nomeCtrl,
                           decoration: const InputDecoration(
@@ -179,404 +371,306 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
                             border: ob,
                           ),
                           validator: (v) {
-                            if (v == null || v.trim().isEmpty) return 'Nome obrigatório';
-                            if (v.trim().length < 3) return 'Mínimo 3 caracteres';
+                            if (v == null || v.trim().isEmpty) {
+                              return 'Nome obrigatorio';
+                            }
+                            if (v.trim().length < 3) return 'Minimo 3 caracteres';
                             return null;
                           },
                         ),
-                        const SizedBox(height: 10),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // — CNPJ ————————————————————————————————
-                            Expanded(
-                              child: TextFormField(
-                                controller: cnpjCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'CNPJ',
-                                  border: ob,
-                                  hintText: '00000000000000',
-                                  helperText: '14 dígitos sem formatação',
-                                ),
-                                keyboardType: TextInputType.number,
-                                inputFormatters: [
-                                  FilteringTextInputFormatter.digitsOnly,
-                                  LengthLimitingTextInputFormatter(14),
-                                ],
-                                validator: (v) {
-                                  final d = (v ?? '').trim();
-                                  if (d.isEmpty) return null;
-                                  if (d.length != 14) return 'CNPJ deve ter 14 dígitos';
-                                  return null;
-                                },
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            // — WhatsApp ————————————————————————————
-                            Expanded(
-                              child: TextFormField(
-                                controller: whatsappCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'WhatsApp da Loja *',
-                                  border: ob,
-                                  hintText: '21999999999',
-                                  helperText: 'DDD + número (10 ou 11 dígitos)',
-                                ),
-                                keyboardType: TextInputType.phone,
-                                inputFormatters: [
-                                  FilteringTextInputFormatter.digitsOnly,
-                                  LengthLimitingTextInputFormatter(11),
-                                ],
-                                validator: (v) {
-                                  final d = (v ?? '').trim();
-                                  if (d.isEmpty) return 'WhatsApp obrigatório';
-                                  if (d.length < 10 || d.length > 11) {
-                                    return 'Informe DDD + 8 ou 9 dígitos';
-                                  }
-                                  return null;
-                                },
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // — Telefone ————————————————————————————
-                            Expanded(
-                              child: TextFormField(
-                                controller: telefoneCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'Telefone',
-                                  border: ob,
-                                  hintText: '21333344444',
-                                  helperText: 'DDD + número (10 ou 11 dígitos)',
-                                ),
-                                keyboardType: TextInputType.phone,
-                                inputFormatters: [
-                                  FilteringTextInputFormatter.digitsOnly,
-                                  LengthLimitingTextInputFormatter(11),
-                                ],
-                                validator: (v) {
-                                  final d = (v ?? '').trim();
-                                  if (d.isEmpty) return null;
-                                  if (d.length < 10 || d.length > 11) {
-                                    return 'Informe DDD + 8 ou 9 dígitos';
-                                  }
-                                  return null;
-                                },
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            // — E-mail ——————————————————————————————
-                            Expanded(
-                              child: TextFormField(
-                                controller: emailCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'E-mail',
-                                  border: ob,
-                                ),
-                                keyboardType: TextInputType.emailAddress,
-                                validator: (v) {
-                                  if (v == null || v.trim().isEmpty) return null;
-                                  final regex = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$');
-                                  if (!regex.hasMatch(v.trim())) return 'E-mail inválido';
-                                  return null;
-                                },
-                              ),
-                            ),
-                          ],
-                        ),
                         const SizedBox(height: 12),
-                        // —— Seção Endereço ————————————————————————
-                        const Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Endereço da Loja',
-                            style: TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                        const SizedBox(height: 8),
                         Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            // — CEP (preenchimento automático) ————
                             Expanded(
                               child: TextFormField(
                                 controller: cepCtrl,
                                 decoration: InputDecoration(
-                                  labelText: 'CEP',
+                                  labelText: 'CEP *',
                                   border: ob,
-                                  hintText: '00000000',
-                                  helperText: '8 dígitos — preenchimento automático',
-                                  suffixIcon: buscandoCep
-                                      ? const SizedBox(
-                                          width: 20,
-                                          height: 20,
-                                          child: Padding(
-                                            padding: EdgeInsets.all(12),
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
+                                  suffixIcon: carregandoCep
+                                      ? const Padding(
+                                          padding: EdgeInsets.all(12),
+                                          child: SizedBox(
+                                            width: 20,
+                                            height: 20,
+                                            child: CircularProgressIndicator(strokeWidth: 2),
                                           ),
                                         )
-                                      : null,
+                                      : IconButton(
+                                          tooltip: 'Buscar endereco por CEP',
+                                          onPressed: preencherPorCep,
+                                          icon: const Icon(Icons.search),
+                                        ),
                                 ),
                                 keyboardType: TextInputType.number,
                                 inputFormatters: [
                                   FilteringTextInputFormatter.digitsOnly,
                                   LengthLimitingTextInputFormatter(8),
+                                  CepInputFormatter(),
                                 ],
-                                onChanged: (v) {
-                                  if (v.length == 8) buscarCep(v);
+                                onChanged: (value) {
+                                  final cepLimpo = value.replaceAll(RegExp(r'[^0-9]'), '');
+                                  if (cepLimpo.length == 8 && !carregandoCep) {
+                                    preencherPorCep();
+                                  }
                                 },
                                 validator: (v) {
-                                  final d = (v ?? '').trim();
-                                  if (d.isEmpty) return null;
-                                  if (d.length != 8) return 'CEP deve ter 8 dígitos';
+                                  final d = (v ?? '').replaceAll(RegExp(r'[^0-9]'), '');
+                                  if (d.length != 8) return 'CEP deve ter 8 digitos';
                                   return null;
                                 },
                               ),
                             ),
                             const SizedBox(width: 10),
-                            // — Logradouro —————————————————————————
-                            Expanded(
-                              flex: 2,
-                              child: TextFormField(
-                                controller: logradouroCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'Logradouro',
-                                  border: ob,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // — Número —————————————————————————————————————————————————————
                             Expanded(
                               child: TextFormField(
                                 controller: numeroCtrl,
                                 decoration: const InputDecoration(
-                                  labelText: 'Número',
+                                  labelText: 'Numero *',
                                   border: ob,
-                                  hintText: 'Ex: 123 ou SN',
-                                  helperText: 'Digits ou SN (sem número)',
                                 ),
-                                textCapitalization: TextCapitalization.characters,
                                 inputFormatters: [
                                   LengthLimitingTextInputFormatter(10),
                                   NumeroEnderecoFormatter(),
                                 ],
                                 validator: (v) {
-                                  final s = (v ?? '').trim().toUpperCase();
-                                  if (s.isEmpty) return null;
-                                  if (s != 'SN' &&
-                                      !RegExp(r'^[0-9]+$').hasMatch(s)) {
-                                    return 'Use apenas números ou \'SN\'';
+                                  if (v == null || v.trim().isEmpty) {
+                                    return 'Informe o numero';
+                                  }
+                                  return null;
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TextFormField(
+                          controller: logradouroCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Logradouro *',
+                            border: ob,
+                          ),
+                          validator: (v) {
+                            if (v == null || v.trim().isEmpty) {
+                              return 'Logradouro obrigatorio';
+                            }
+                            return null;
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        TextFormField(
+                          controller: complementoCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Complemento',
+                            border: ob,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: bairroCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'Bairro *',
+                                  border: ob,
+                                ),
+                                validator: (v) {
+                                  if (v == null || v.trim().isEmpty) {
+                                    return 'Bairro obrigatorio';
                                   }
                                   return null;
                                 },
                               ),
                             ),
                             const SizedBox(width: 10),
-                            // — Complemento ————————————————————————
-                            Expanded(
-                              flex: 2,
-                              child: TextFormField(
-                                controller: complementoCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'Complemento',
-                                  border: ob,
-                                ),
-                                inputFormatters: [
-                                  LengthLimitingTextInputFormatter(60),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // — Bairro —————————————————————————————
-                            Expanded(
-                              child: TextFormField(
-                                controller: bairroCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'Bairro',
-                                  border: ob,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            // — Cidade —————————————————————————————
                             Expanded(
                               child: TextFormField(
                                 controller: cidadeCtrl,
                                 decoration: const InputDecoration(
-                                  labelText: 'Cidade',
+                                  labelText: 'Cidade *',
                                   border: ob,
                                 ),
+                                validator: (v) {
+                                  if (v == null || v.trim().isEmpty) {
+                                    return 'Cidade obrigatoria';
+                                  }
+                                  return null;
+                                },
                               ),
                             ),
                             const SizedBox(width: 10),
-                            // — UF ——————————————————————————————————
                             SizedBox(
-                              width: 80,
+                              width: 88,
                               child: TextFormField(
                                 controller: ufCtrl,
                                 decoration: const InputDecoration(
-                                  labelText: 'UF',
+                                  labelText: 'UF *',
                                   border: ob,
                                 ),
                                 textCapitalization: TextCapitalization.characters,
                                 inputFormatters: [
-                                  FilteringTextInputFormatter.allow(
-                                    RegExp(r'[a-zA-Z]'),
-                                  ),
+                                  FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z]')),
                                   LengthLimitingTextInputFormatter(2),
-                                  _UpperCaseFormatter(),
+                                  UpperCaseTextFormatter(),
                                 ],
                                 validator: (v) {
-                                  final s = (v ?? '').trim().toUpperCase();
-                                  if (s.isEmpty) return null;
-                                  const ufs = {
-                                    'AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF',
-                                    'ES', 'GO', 'MA', 'MT', 'MS', 'MG', 'PA',
-                                    'PB', 'PR', 'PE', 'PI', 'RJ', 'RN', 'RS',
-                                    'RO', 'RR', 'SC', 'SP', 'SE', 'TO',
-                                  };
-                                  if (!ufs.contains(s)) return 'UF inválida';
+                                  if (v == null || v.trim().length != 2) {
+                                    return 'UF';
+                                  }
                                   return null;
                                 },
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 12),
-                        // —— Seção Frete ————————————————————————————
-                        const Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Configuração de Frete',
-                            style: TextStyle(fontWeight: FontWeight.bold),
+                        const SizedBox(height: 10),
+                        TextFormField(
+                          controller: whatsappCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'WhatsApp da Loja *',
+                            border: ob,
+                            hintText: '21999999999',
                           ),
+                          keyboardType: TextInputType.phone,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                            LengthLimitingTextInputFormatter(11),
+                          ],
+                          validator: (v) {
+                            final d = (v ?? '').trim();
+                            if (d.length < 10 || d.length > 11) {
+                              return 'Informe DDD + numero valido';
+                            }
+                            return null;
+                          },
+                        ),
+                        const SizedBox(height: 14),
+                        const Text(
+                          'Configuracao de Frete e Entrega',
+                          style: TextStyle(fontWeight: FontWeight.bold),
                         ),
                         const SizedBox(height: 8),
-                        SizedBox(
-                          width: double.infinity,
-                          child: SegmentedButton<String>(
-                            segments: const [
-                              ButtonSegment<String>(
-                                value: 'FIXO',
-                                icon: Icon(Icons.paid),
-                                label: Text('Frete fixo'),
-                              ),
-                              ButtonSegment<String>(
-                                value: 'POR_KM',
-                                icon: Icon(Icons.route),
-                                label: Text('Frete por km'),
-                              ),
-                            ],
-                            selected: {tipoFrete},
-                            showSelectedIcon: false,
-                            onSelectionChanged: (selecionados) {
-                              setStateDialog(() => tipoFrete = selecionados.first);
-                            },
-                          ),
+                        SegmentedButton<String>(
+                          segments: const [
+                            ButtonSegment<String>(
+                              value: 'FIXO',
+                              icon: Icon(Icons.attach_money),
+                              label: Text('Frete fixo'),
+                            ),
+                            ButtonSegment<String>(
+                              value: 'POR_KM',
+                              icon: Icon(Icons.route),
+                              label: Text('Frete por KM'),
+                            ),
+                          ],
+                          selected: {tipoFrete},
+                          onSelectionChanged: (selecionados) {
+                            setStateDialog(() => tipoFrete = selecionados.first);
+                          },
                         ),
                         const SizedBox(height: 10),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                        TextFormField(
+                          controller: valorFreteCtrl,
+                          decoration: InputDecoration(
+                            labelText: tipoFrete == 'FIXO'
+                                ? 'Valor fixo de entrega (R\$) *'
+                                : 'Valor por KM (R\$) *',
+                            border: ob,
+                          ),
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          inputFormatters: [
+                            FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]')),
+                          ],
+                          validator: (v) {
+                            final val = double.tryParse((v ?? '').replaceAll(',', '.'));
+                            if (val == null || val < 0) return 'Valor invalido';
+                            return null;
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        Text('Raio maximo de entrega: ${raioMaximoKm.toStringAsFixed(1)} km'),
+                        Slider(
+                          value: raioMaximoKm,
+                          min: 1,
+                          max: 50,
+                          divisions: 98,
+                          label: '${raioMaximoKm.toStringAsFixed(1)} km',
+                          onChanged: (v) => setStateDialog(() => raioMaximoKm = v),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
                           children: [
-                            // — Raio máximo ————————————————————————
-                            Expanded(
-                              child: TextFormField(
-                                controller: raioCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'Raio máximo (km) *',
-                                  border: ob,
-                                ),
-                                keyboardType: const TextInputType.numberWithOptions(
-                                  decimal: true,
-                                ),
-                                inputFormatters: [
-                                  FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]')),
-                                ],
-                                validator: (v) {
-                                  final val = double.tryParse(
-                                    (v ?? '').replaceAll(',', '.'),
-                                  );
-                                  if (val == null || val <= 0) return 'Informe raio > 0';
-                                  return null;
-                                },
-                              ),
+                            ElevatedButton.icon(
+                              onPressed: carregandoMapa ? null : localizarNoMapa,
+                              icon: const Icon(Icons.map),
+                              label: const Text('Validar endereco no mapa'),
                             ),
-                            const SizedBox(width: 10),
-                            // — Valor frete fixo ———————————————————
-                            Expanded(
-                              child: TextFormField(
-                                controller: freteFixoCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'Valor frete fixo (R\$)',
-                                  border: ob,
-                                ),
-                                keyboardType: const TextInputType.numberWithOptions(
-                                  decimal: true,
-                                ),
-                                inputFormatters: [
-                                  FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]')),
-                                ],
-                                enabled: tipoFrete == 'FIXO',
-                                validator: (v) {
-                                  if (tipoFrete != 'FIXO') return null;
-                                  final val = double.tryParse(
-                                    (v ?? '').replaceAll(',', '.'),
-                                  );
-                                  if (val == null || val < 0) return 'Valor inválido';
-                                  return null;
-                                },
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            // — Valor por km ———————————————————————
-                            Expanded(
-                              child: TextFormField(
-                                controller: freteKmCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: 'Valor por km (R\$)',
-                                  border: ob,
-                                ),
-                                keyboardType: const TextInputType.numberWithOptions(
-                                  decimal: true,
-                                ),
-                                inputFormatters: [
-                                  FilteringTextInputFormatter.allow(RegExp(r'[0-9,.]')),
-                                ],
-                                enabled: tipoFrete == 'POR_KM',
-                                validator: (v) {
-                                  if (tipoFrete != 'POR_KM') return null;
-                                  final val = double.tryParse(
-                                    (v ?? '').replaceAll(',', '.'),
-                                  );
-                                  if (val == null || val < 0) return 'Valor inválido';
-                                  return null;
-                                },
-                              ),
+                            OutlinedButton.icon(
+                              onPressed: carregandoMapa ? null : usarMinhaLocalizacao,
+                              icon: const Icon(Icons.my_location),
+                              label: const Text('Usar minha localizacao'),
                             ),
                           ],
                         ),
                         const SizedBox(height: 10),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(10),
+                          child: SizedBox(
+                            height: 250,
+                            child: FlutterMap(
+                              options: MapOptions(
+                                initialCenter: coordenada,
+                                initialZoom: 13,
+                              ),
+                              children: [
+                                TileLayer(
+                                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                                  userAgentPackageName: 'com.lanchonete.controle',
+                                ),
+                                CircleLayer(
+                                  circles: [
+                                    CircleMarker(
+                                      point: coordenada,
+                                      radius: raioMaximoKm * 30,
+                                      color: Colors.orange.withAlpha(60),
+                                      borderColor: Colors.deepOrange,
+                                      borderStrokeWidth: 2,
+                                      useRadiusInMeter: true,
+                                    ),
+                                  ],
+                                ),
+                                MarkerLayer(
+                                  markers: [
+                                    Marker(
+                                      point: coordenada,
+                                      width: 44,
+                                      height: 44,
+                                      child: const Icon(
+                                        Icons.location_on,
+                                        color: Colors.red,
+                                        size: 40,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Coordenadas: ${coordenada.latitude.toStringAsFixed(6)}, ${coordenada.longitude.toStringAsFixed(6)}',
+                          style: const TextStyle(fontSize: 12, color: Colors.black54),
+                        ),
                         SwitchListTile(
                           value: isAberta,
                           onChanged: (value) => setStateDialog(() => isAberta = value),
                           title: const Text('Loja aberta para pedidos'),
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
                         ),
                       ],
                     ),
@@ -592,69 +686,62 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
                   onPressed: () async {
                     if (!formKey.currentState!.validate()) return;
 
-                    final raio = double.parse(
-                      raioCtrl.text.replaceAll(',', '.'),
-                    );
-                    final freteFixo =
-                        double.tryParse(freteFixoCtrl.text.replaceAll(',', '.')) ?? 0;
-                    final freteKm =
-                        double.tryParse(freteKmCtrl.text.replaceAll(',', '.')) ?? 0;
+                    final valorFreteBase =
+                        double.parse(valorFreteCtrl.text.replaceAll(',', '.'));
 
                     final payload = Loja(
                       idLoja: loja?.idLoja ?? '',
-                      nomeLoja: nomeCtrl.text.trim(),
-                      cnpj: cnpjCtrl.text.trim().isEmpty ? null : cnpjCtrl.text.trim(),
-                      cep: cepCtrl.text.trim().isEmpty ? null : cepCtrl.text.trim(),
-                      logradouro: logradouroCtrl.text.trim().isEmpty
-                          ? null
-                          : logradouroCtrl.text.trim(),
-                      numero:
-                          numeroCtrl.text.trim().isEmpty ? null : numeroCtrl.text.trim(),
+                      nome: nomeCtrl.text.trim(),
+                      enderecoCompleto: _montarEnderecoCompleto(
+                        logradouro: logradouroCtrl.text,
+                        numero: numeroCtrl.text,
+                        complemento: complementoCtrl.text,
+                        bairro: bairroCtrl.text,
+                        cidade: cidadeCtrl.text,
+                        uf: ufCtrl.text,
+                        cep: cepCtrl.text,
+                      ),
+                      cep: cepCtrl.text.replaceAll(RegExp(r'[^0-9]'), ''),
+                      logradouro: logradouroCtrl.text.trim(),
+                      numero: numeroCtrl.text.trim(),
                       complemento: complementoCtrl.text.trim().isEmpty
                           ? null
                           : complementoCtrl.text.trim(),
-                      bairro:
-                          bairroCtrl.text.trim().isEmpty ? null : bairroCtrl.text.trim(),
-                      cidade:
-                          cidadeCtrl.text.trim().isEmpty ? null : cidadeCtrl.text.trim(),
-                      uf: ufCtrl.text.trim().isEmpty
-                          ? null
-                          : ufCtrl.text.trim().toUpperCase(),
-                      tipoCalculoFrete: tipoFrete,
-                      valorFreteFixo: tipoFrete == 'FIXO' ? freteFixo : null,
-                      valorFretePorKm: tipoFrete == 'POR_KM' ? freteKm : null,
-                      raioMaximoKm: raio,
+                      bairro: bairroCtrl.text.trim(),
+                      cidade: cidadeCtrl.text.trim(),
+                      uf: ufCtrl.text.trim().toUpperCase(),
+                      latitude: coordenada.latitude,
+                      longitude: coordenada.longitude,
+                      raioMaximoKm: raioMaximoKm,
                       whatsappLoja: whatsappCtrl.text.trim(),
-                      emailLoja:
-                          emailCtrl.text.trim().isEmpty ? null : emailCtrl.text.trim(),
-                      telefoneLoja: telefoneCtrl.text.trim().isEmpty
-                          ? null
-                          : telefoneCtrl.text.trim(),
                       isAberta: isAberta,
+                      tipoFrete: tipoFrete,
+                      valorFreteBase: valorFreteBase,
                     );
 
                     final messenger = ScaffoldMessenger.of(context);
-                    final nav = Navigator.of(context);
                     try {
                       if (loja == null) {
-                        await _repository.criarLoja(payload);
+                        await _criarLoja(payload);
                       } else {
-                        await _repository.atualizarLoja(payload);
+                        await _atualizarLoja(payload);
                       }
-                      nav.pop();
+                      if (!context.mounted) return;
+                      Navigator.pop(context);
                       messenger.showSnackBar(
                         SnackBar(
-                          content: Text(loja == null
-                              ? 'Loja cadastrada com sucesso.'
-                              : 'Loja atualizada com sucesso.'),
+                          content: Text(
+                            loja == null
+                                ? 'Loja cadastrada com sucesso.'
+                                : 'Loja atualizada com sucesso.',
+                          ),
                           backgroundColor: Colors.green,
                         ),
                       );
                     } catch (e) {
-                      final mensagemErro = _mensagemErroSalvarLoja(e);
                       messenger.showSnackBar(
                         SnackBar(
-                          content: Text(mensagemErro),
+                          content: Text(_mensagemErroSalvarLoja(e)),
                           backgroundColor: Colors.red,
                         ),
                       );
@@ -674,15 +761,43 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
   Widget build(BuildContext context) {
     return Scaffold(
       body: StreamBuilder<List<Loja>>(
-        stream: _repository.observarLojas(),
+        stream: _observarLojas(),
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting) {
             return const Center(child: CircularProgressIndicator());
           }
 
           if (snapshot.hasError) {
-            return Center(
-              child: Text(_mensagemErroCarregarLojas(snapshot.error)),
+            return Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'ERP Admin - Cadastro de Lojas',
+                          style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      ElevatedButton.icon(
+                        onPressed: () => _abrirDialogCadastro(),
+                        icon: const Icon(Icons.add_business),
+                        label: const Text('Nova Loja'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Card(
+                    color: Colors.red.shade50,
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text(_mensagemErroCarregarLojas(snapshot.error)),
+                    ),
+                  ),
+                ],
+              ),
             );
           }
 
@@ -710,7 +825,7 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
                 ),
                 const SizedBox(height: 8),
                 const Text(
-                  'Gerencie unidades, endereco, frete e status de funcionamento.',
+                  'Cadastro profissional com CEP automatico, mapa e raio de entrega parametrizavel.',
                   style: TextStyle(color: Colors.black54),
                 ),
                 const SizedBox(height: 16),
@@ -718,12 +833,13 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
                   child: Card(
                     child: ListView.separated(
                       itemCount: lojas.length,
-                      separatorBuilder: (_, index) => const Divider(height: 1),
+                      separatorBuilder: (context, index) =>
+                          const Divider(height: 1),
                       itemBuilder: (context, index) {
                         final loja = lojas[index];
-                        final freteDescricao = loja.tipoCalculoFrete == 'FIXO'
-                            ? 'Frete Fixo: R\$ ${(loja.valorFreteFixo ?? 0).toStringAsFixed(2).replaceAll('.', ',')}'
-                            : 'Frete por KM: R\$ ${(loja.valorFretePorKm ?? 0).toStringAsFixed(2).replaceAll('.', ',')}';
+                        final freteDescricao = loja.tipoFrete == 'FIXO'
+                            ? 'Frete Fixo: R\$ ${loja.valorFreteBase.toStringAsFixed(2).replaceAll('.', ',')}'
+                            : 'Frete por KM: R\$ ${loja.valorFreteBase.toStringAsFixed(2).replaceAll('.', ',')}';
 
                         return ListTile(
                           leading: CircleAvatar(
@@ -731,12 +847,14 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
                                 loja.isAberta ? Colors.green.shade100 : Colors.grey.shade300,
                             child: Icon(
                               loja.isAberta ? Icons.storefront : Icons.store_mall_directory,
-                              color: loja.isAberta ? Colors.green.shade900 : Colors.grey.shade700,
+                              color: loja.isAberta
+                                  ? Colors.green.shade900
+                                  : Colors.grey.shade700,
                             ),
                           ),
-                          title: Text(loja.nomeLoja),
+                          title: Text(loja.nome),
                           subtitle: Text(
-                            '${loja.cidade ?? '-'} / ${loja.uf ?? '-'} | $freteDescricao | WhatsApp: ${loja.whatsappLoja}',
+                            '${loja.enderecoCompleto} | $freteDescricao | Raio: ${loja.raioMaximoKm.toStringAsFixed(1)} km',
                           ),
                           trailing: Wrap(
                             spacing: 8,
@@ -746,7 +864,7 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
                                 value: loja.isAberta,
                                 onChanged: (value) async {
                                   try {
-                                    await _repository.alterarStatusAbertura(
+                                    await _effectiveRepository.alterarStatusAbertura(
                                       idLoja: loja.idLoja,
                                       isAberta: value,
                                     );
@@ -779,12 +897,4 @@ class _TelaGestaoLojasState extends State<TelaGestaoLojas> {
       ),
     );
   }
-}
-class _UpperCaseFormatter extends TextInputFormatter {
-  @override
-  TextEditingValue formatEditUpdate(
-    TextEditingValue oldValue,
-    TextEditingValue newValue,
-  ) =>
-      newValue.copyWith(text: newValue.text.toUpperCase());
 }

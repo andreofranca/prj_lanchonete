@@ -254,8 +254,17 @@ class AppLanchonete extends StatelessWidget {
 class AuthGate extends StatelessWidget {
   const AuthGate({super.key});
 
+  static const bool _liberarSistemaSemLogin = bool.fromEnvironment(
+    'LIBERAR_SISTEMA_TESTE',
+    defaultValue: false,
+  );
+
   @override
   Widget build(BuildContext context) {
+    if (_liberarSistemaSemLogin) {
+      return const PainelTesteCompleto();
+    }
+
     final auth = Supabase.instance.client.auth;
     return StreamBuilder<AuthState>(
       stream: auth.onAuthStateChange,

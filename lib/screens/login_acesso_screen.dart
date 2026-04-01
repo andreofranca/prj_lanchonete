@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../formatters.dart';
@@ -30,6 +31,9 @@ class _TelaLoginAcessoState extends State<TelaLoginAcesso> {
 
   SupabaseClient get _supabase => Supabase.instance.client;
 
+  String _normalizarUsuario(String value) => value.trim().toUpperCase();
+  String? get _emailRedirectTo => kIsWeb ? Uri.base.origin : null;
+
   @override
   void dispose() {
     _loginEmailCtrl.dispose();
@@ -57,6 +61,17 @@ class _TelaLoginAcessoState extends State<TelaLoginAcesso> {
     return null;
   }
 
+  String _mensagemFalhaCadastro(AuthException e) {
+    final msg = e.message.toLowerCase();
+    if (msg.contains('rate limit') || msg.contains('too many requests')) {
+      return 'Limite de envio de e-mail atingido. Aguarde alguns minutos e tente novamente.';
+    }
+    if (msg.contains('already') && msg.contains('registered')) {
+      return 'Este e-mail ja esta cadastrado. Tente entrar ou recuperar o acesso.';
+    }
+    return 'Falha ao registrar: ${e.message}';
+  }
+
   Future<void> _entrar() async {
     if (!_formLogin.currentState!.validate()) return;
 
@@ -64,10 +79,36 @@ class _TelaLoginAcessoState extends State<TelaLoginAcesso> {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
+      final loginInformado = _loginEmailCtrl.text.trim();
+      String? emailLogin;
+
+      if (loginInformado.contains('@')) {
+        emailLogin = loginInformado.toLowerCase();
+      } else {
+        final usuarioNormalizado = _normalizarUsuario(loginInformado);
+        emailLogin = await _supabase.rpc(
+          'fn_resolver_email_login',
+          params: {'p_usuario': usuarioNormalizado},
+        ) as String?;
+      }
+
+      if (emailLogin == null || emailLogin.trim().isEmpty) {
+        throw const AuthException(
+          'Usuario nao encontrado. Tente entrar com o e-mail cadastrado.',
+        );
+      }
+
       await _supabase.auth.signInWithPassword(
-        email: _loginEmailCtrl.text.trim(),
+        email: emailLogin.trim().toLowerCase(),
         password: _loginSenhaCtrl.text,
       );
+
+      try {
+        await _supabase.rpc('fn_sync_usuario_logado');
+      } catch (_) {
+        // Se a funcao ainda nao estiver aplicada no banco, o login continua.
+      }
+
       if (!mounted) return;
       messenger.showSnackBar(
         const SnackBar(
@@ -81,6 +122,13 @@ class _TelaLoginAcessoState extends State<TelaLoginAcesso> {
           content: Text('Falha no login: ${e.message}'),
           backgroundColor: Colors.red,
         ),
+      );
+    } on PostgrestException catch (e) {
+      final msg = e.code == 'PGRST202'
+          ? 'Funcao de login por usuario nao encontrada no banco. Aplique a migration 20260326_003_login_usuario_uppercase.sql.'
+          : 'Falha ao consultar usuario de acesso. ${e.message}';
+      messenger.showSnackBar(
+        SnackBar(content: Text(msg), backgroundColor: Colors.red),
       );
     } catch (_) {
       messenger.showSnackBar(
@@ -101,65 +149,59 @@ class _TelaLoginAcessoState extends State<TelaLoginAcesso> {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
+      final usuarioCadastro = _normalizarUsuario(_cadUsuarioCtrl.text);
+      final emailCadastro = _cadEmailCtrl.text.trim().toLowerCase();
+      final nomeCadastro = _cadNomeCtrl.text.trim();
+      var precisaConfirmarEmail = false;
+
       final authResponse = await _supabase.auth.signUp(
-        email: _cadEmailCtrl.text.trim(),
+        email: emailCadastro,
         password: _cadSenhaCtrl.text,
+        emailRedirectTo: _emailRedirectTo,
         data: {
           'cargo': 'SUPER_ADMIN',
-          'usuario': _cadUsuarioCtrl.text.trim(),
-          'nome_completo': _cadNomeCtrl.text.trim(),
+          'usuario': usuarioCadastro,
+          'nome_completo': nomeCadastro,
         },
       );
 
       if (authResponse.session == null) {
+        precisaConfirmarEmail = true;
+
         messenger.showSnackBar(
-          const SnackBar(
-            content: Text('Conta criada. Confirme o e-mail para concluir o acesso.'),
+          SnackBar(
+            content: Text(
+              'Cadastro realizado com sucesso. Verifique o e-mail de confirmacao em $emailCadastro (caixa de entrada e spam).',
+            ),
             backgroundColor: Colors.orange,
+            duration: const Duration(seconds: 8),
           ),
         );
-        return;
       }
-
-      final usuarioUpsert = await _supabase
-          .from('usuarios')
-          .upsert({
-            'usuario': _cadUsuarioCtrl.text.trim(),
-            'nome_completo': _cadNomeCtrl.text.trim(),
-            'cargo': 'SUPER_ADMIN',
-            'id_loja': null,
-            'email': _cadEmailCtrl.text.trim(),
-            'is_ativo': true,
-          }, onConflict: 'usuario')
-          .select('id_usuario')
-          .single();
-
-      await _supabase.rpc(
-        'fn_definir_senha_usuario',
-        params: {
-          'p_id_usuario': usuarioUpsert['id_usuario'],
-          'p_nova_senha': _cadSenhaCtrl.text,
-        },
-      );
 
       if (!mounted) return;
       messenger.showSnackBar(
-        const SnackBar(
-          content: Text('Acesso SUPER_ADMIN criado com sucesso.'),
-          backgroundColor: Colors.green,
+        SnackBar(
+          content: Text(
+            precisaConfirmarEmail
+                ? 'Cadastro SUPER_ADMIN concluido. Confirme o e-mail enviado para $emailCadastro para finalizar o primeiro acesso.'
+                : 'Cadastro SUPER_ADMIN concluido com sucesso.',
+          ),
+          backgroundColor: precisaConfirmarEmail ? Colors.orange : Colors.green,
+          duration: const Duration(seconds: 8),
         ),
       );
     } on AuthException catch (e) {
       messenger.showSnackBar(
         SnackBar(
-          content: Text('Falha ao registrar: ${e.message}'),
+          content: Text(_mensagemFalhaCadastro(e)),
           backgroundColor: Colors.red,
         ),
       );
     } on PostgrestException catch (e) {
       final msg = (e.code == '42501')
-          ? 'Sem permissao para concluir o perfil. Faca login com SUPER_ADMIN.'
-          : 'Falha ao salvar perfil de acesso. ${e.message}';
+          ? 'Sem permissao para concluir o cadastro de acesso.'
+          : 'Falha ao registrar acesso. ${e.message}';
       messenger.showSnackBar(
         SnackBar(content: Text(msg), backgroundColor: Colors.red),
       );
@@ -184,13 +226,19 @@ class _TelaLoginAcessoState extends State<TelaLoginAcesso> {
           TextFormField(
             controller: _loginEmailCtrl,
             decoration: const InputDecoration(
-              labelText: 'E-mail',
+              labelText: 'Usuario ou e-mail',
               border: OutlineInputBorder(),
             ),
-            keyboardType: TextInputType.emailAddress,
+            textCapitalization: TextCapitalization.characters,
+            inputFormatters: [UpperCaseTextFormatter()],
             validator: (v) {
-              if (v == null || v.trim().isEmpty) return 'Informe o e-mail';
-              return InputValidator.validateEmail(v);
+              if (v == null || v.trim().isEmpty) {
+                return 'Informe o usuario ou e-mail';
+              }
+              if (!v.contains('@') && v.trim().length < 3) {
+                return 'Usuario deve ter ao menos 3 caracteres';
+              }
+              return null;
             },
           ),
           const SizedBox(height: 12),
@@ -251,6 +299,8 @@ class _TelaLoginAcessoState extends State<TelaLoginAcesso> {
               labelText: 'Usuario (login interno)',
               border: OutlineInputBorder(),
             ),
+            textCapitalization: TextCapitalization.characters,
+            inputFormatters: [UpperCaseTextFormatter()],
             validator: (v) {
               if (v == null || v.trim().isEmpty) return 'Informe o usuario';
               if (v.trim().length < 3) return 'Usuario deve ter ao menos 3 caracteres';

@@ -1,7 +1,7 @@
 class Loja {
   final String idLoja;
-  final String nomeLoja;
-  final String? cnpj;
+  final String nome;
+  final String enderecoCompleto;
   final String? cep;
   final String? logradouro;
   final String? numero;
@@ -11,19 +11,22 @@ class Loja {
   final String? uf;
   final double? latitude;
   final double? longitude;
-  final String tipoCalculoFrete;
-  final double? valorFreteFixo;
-  final double? valorFretePorKm;
   final double raioMaximoKm;
   final String whatsappLoja;
-  final String? emailLoja;
-  final String? telefoneLoja;
   final bool isAberta;
+  final String tipoFrete;
+  final double valorFreteBase;
+
+  // Compatibilidade temporaria para telas antigas.
+  String get nomeLoja => nome;
+  String get tipoCalculoFrete => tipoFrete;
+  double? get valorFreteFixo => tipoFrete == 'FIXO' ? valorFreteBase : null;
+  double? get valorFretePorKm => tipoFrete == 'POR_KM' ? valorFreteBase : null;
 
   const Loja({
     required this.idLoja,
-    required this.nomeLoja,
-    this.cnpj,
+    required this.nome,
+    required this.enderecoCompleto,
     this.cep,
     this.logradouro,
     this.numero,
@@ -33,23 +36,17 @@ class Loja {
     this.uf,
     this.latitude,
     this.longitude,
-    required this.tipoCalculoFrete,
-    this.valorFreteFixo,
-    this.valorFretePorKm,
     required this.raioMaximoKm,
     required this.whatsappLoja,
-    this.emailLoja,
-    this.telefoneLoja,
     required this.isAberta,
-  }) : assert(nomeLoja != ''),
-       assert(tipoCalculoFrete == 'FIXO' || tipoCalculoFrete == 'POR_KM'),
-       assert(raioMaximoKm > 0),
-       assert(whatsappLoja != '');
+    required this.tipoFrete,
+    required this.valorFreteBase,
+  });
 
   Loja copyWith({
     String? idLoja,
-    String? nomeLoja,
-    String? cnpj,
+    String? nome,
+    String? enderecoCompleto,
     String? cep,
     String? logradouro,
     String? numero,
@@ -59,19 +56,16 @@ class Loja {
     String? uf,
     double? latitude,
     double? longitude,
-    String? tipoCalculoFrete,
-    double? valorFreteFixo,
-    double? valorFretePorKm,
     double? raioMaximoKm,
     String? whatsappLoja,
-    String? emailLoja,
-    String? telefoneLoja,
     bool? isAberta,
+    String? tipoFrete,
+    double? valorFreteBase,
   }) {
     return Loja(
       idLoja: idLoja ?? this.idLoja,
-      nomeLoja: nomeLoja ?? this.nomeLoja,
-      cnpj: cnpj ?? this.cnpj,
+      nome: nome ?? this.nome,
+      enderecoCompleto: enderecoCompleto ?? this.enderecoCompleto,
       cep: cep ?? this.cep,
       logradouro: logradouro ?? this.logradouro,
       numero: numero ?? this.numero,
@@ -81,22 +75,19 @@ class Loja {
       uf: uf ?? this.uf,
       latitude: latitude ?? this.latitude,
       longitude: longitude ?? this.longitude,
-      tipoCalculoFrete: tipoCalculoFrete ?? this.tipoCalculoFrete,
-      valorFreteFixo: valorFreteFixo ?? this.valorFreteFixo,
-      valorFretePorKm: valorFretePorKm ?? this.valorFretePorKm,
       raioMaximoKm: raioMaximoKm ?? this.raioMaximoKm,
       whatsappLoja: whatsappLoja ?? this.whatsappLoja,
-      emailLoja: emailLoja ?? this.emailLoja,
-      telefoneLoja: telefoneLoja ?? this.telefoneLoja,
       isAberta: isAberta ?? this.isAberta,
+      tipoFrete: tipoFrete ?? this.tipoFrete,
+      valorFreteBase: valorFreteBase ?? this.valorFreteBase,
     );
   }
 
   Map<String, dynamic> toMap() {
     return {
       'id_loja': idLoja,
-      'nome_loja': nomeLoja,
-      'cnpj': cnpj,
+      'nome': nome,
+      'endereco_completo': enderecoCompleto,
       'cep': cep,
       'logradouro': logradouro,
       'numero': numero,
@@ -106,39 +97,44 @@ class Loja {
       'uf': uf,
       'latitude': latitude,
       'longitude': longitude,
-      'tipo_calculo_frete': tipoCalculoFrete,
-      'valor_frete_fixo': valorFreteFixo,
-      'valor_frete_por_km': valorFretePorKm,
       'raio_maximo_km': raioMaximoKm,
       'whatsapp_loja': whatsappLoja,
-      'email_loja': emailLoja,
-      'telefone_loja': telefoneLoja,
       'is_aberta': isAberta,
+      'tipo_frete': tipoFrete,
+      'valor_frete_base': valorFreteBase,
     };
   }
 
   factory Loja.fromMap(Map<String, dynamic> map) {
+    final nome = (map['nome'] ?? map['nome_loja'] ?? 'Loja Nova').toString();
+    
+    final tipoFreteRaw = (map['tipo_frete'] ?? map['tipo_calculo_frete'] ?? 'FIXO').toString().toUpperCase();
+    final tipoFrete = (tipoFreteRaw == 'FIXO' || tipoFreteRaw == 'POR_KM') ? tipoFreteRaw : 'FIXO';
+
+    final valorFreteBase = (map['valor_frete_base'] as num?)?.toDouble() ??
+        (tipoFrete == 'FIXO'
+            ? (map['valor_frete_fixo'] as num?)?.toDouble()
+            : (map['valor_frete_por_km'] as num?)?.toDouble()) ??
+        0.0;
+
     return Loja(
-      idLoja: map['id_loja'].toString(),
-      nomeLoja: (map['nome_loja'] ?? '') as String,
-      cnpj: map['cnpj'] as String?,
-      cep: map['cep'] as String?,
-      logradouro: map['logradouro'] as String?,
-      numero: map['numero'] as String?,
-      complemento: map['complemento'] as String?,
-      bairro: map['bairro'] as String?,
-      cidade: map['cidade'] as String?,
-      uf: map['uf'] as String?,
+      idLoja: (map['id_loja'] ?? '').toString(),
+      nome: nome,
+      enderecoCompleto: (map['endereco_completo'] ?? '').toString(),
+      cep: map['cep']?.toString(),
+      logradouro: map['logradouro']?.toString(),
+      numero: map['numero']?.toString(),
+      complemento: map['complemento']?.toString(),
+      bairro: map['bairro']?.toString(),
+      cidade: map['cidade']?.toString(),
+      uf: map['uf']?.toString(),
       latitude: (map['latitude'] as num?)?.toDouble(),
       longitude: (map['longitude'] as num?)?.toDouble(),
-      tipoCalculoFrete: (map['tipo_calculo_frete'] ?? 'POR_KM') as String,
-      valorFreteFixo: (map['valor_frete_fixo'] as num?)?.toDouble(),
-      valorFretePorKm: (map['valor_frete_por_km'] as num?)?.toDouble(),
       raioMaximoKm: (map['raio_maximo_km'] as num? ?? 8).toDouble(),
-      whatsappLoja: (map['whatsapp_loja'] ?? '') as String,
-      emailLoja: map['email_loja'] as String?,
-      telefoneLoja: map['telefone_loja'] as String?,
-      isAberta: (map['is_aberta'] as bool?) ?? true,
+      whatsappLoja: (map['whatsapp_loja'] ?? '').toString(),
+      isAberta: (map['is_aberta'] as bool?) ?? false,
+      tipoFrete: tipoFrete,
+      valorFreteBase: valorFreteBase,
     );
   }
 }
