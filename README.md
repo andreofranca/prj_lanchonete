@@ -1,17 +1,32 @@
-# Quentinhas Pro
-### ERP para Comida Caseira, Quentinhas e Delivery
+# ERP Lanchonete Pro
 
-**Origem:** Este projeto nasce da evolução estrutural do ERP Lanchonete Pro (`prj_lanchonete`), preservando o patrimônio histórico e verticalizando-o para o domínio de Comida Caseira (ofertas do dia, porcionamento, controle rígido de concorrência e idempotência logística/financeira).
+Sistema de gestão para lanchonetes e delivery, em **Flutter + Supabase (PostgreSQL)** — projeto pessoal de André de Oliveira França, nascido da experiência de quem passou 18 anos construindo ERP corporativo em Oracle e quis aplicar o mesmo rigor de regra de negócio num produto próprio.
 
-## Visão Geral da Arquitetura
-O sistema opera através de uma **Transition Engine** centralizada em PostgreSQL (Supabase), permitindo que fluxos híbridos (WhatsApp, Web, Flutter de Balcão) entrem concorrentemente sem causar inconsistências de banco, travamento de estoque (overselling) ou duplicação de pagamentos (idempotência webhooks).
+> Este repositório é a base histórica do projeto. A evolução estrutural para comida caseira/quentinhas vive em [quentinhas-pro](https://github.com/andreofranca/quentinhas-pro).
 
-## Status de Deploy (Supabase)
-⚠️ **NENHUMA** migração do novo modelo (EOS-003) foi executada contra a base. O schema do Supabase atualmente permanece intocado (Legado).
+## O que o sistema cobre
 
-## Engenharia Orientada a Sistemas (EOS)
-A trilha de construção atual está pausada formalmente no checkpoint `EOS-003.2`. 
-Para detalhes arquiteturais, veja a pasta `docs/` e o documento principal `docs/PROJECT_CHECKPOINT.md`.
+- **Produtos e ingredientes** — cadastro e edição com ficha técnica (ingredientes por produto)
+- **Controle de estoque** — saldo atual, custo unitário e histórico de movimentações com auditoria
+- **Ponto de venda (protótipo)** — fluxo cozinha → caixa → concluídos/cancelados
+- **Funcionários (protótipo)** — cadastro com ativação/desativação e validação de administrador
 
-## Próxima Etapa de Retomada
-Para retomar a construção, a missão mandatória é a **EOS-003.3 — Code Review dos SQLs**.
+## Arquitetura
+
+- **Flutter** (Android, iOS, web e desktop a partir da mesma base) — telas em `lib/screens`, modelos em `lib/models`, acesso a dados em `lib/repositories`
+- **Supabase/PostgreSQL** — schema e migrações em `supabase/`, com a regra de negócio pesada no banco (constraints, transições de estado e idempotência), do jeito que um DBA Oracle faria
+- **Documentação de engenharia** em `docs/` — domínio, regras de negócio, invariantes, decisões e dívida técnica registrados
+
+## Como rodar
+
+```bash
+flutter pub get
+flutter run
+```
+
+As credenciais do Supabase vão em arquivo local de defines (veja `dart_defines.local.example.json`) — nunca no repositório.
+
+## Autor
+
+André de Oliveira França — Especialista Oracle | Desenvolvedor Back-end Sênior
+[LinkedIn](https://www.linkedin.com/in/andre-o-franca) · [GitHub](https://github.com/andreofranca)
